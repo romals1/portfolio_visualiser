@@ -2,6 +2,51 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --gain: #006c10;
+  --loss: #dc3c3d;
+  --accent: #257de0;
+  color-scheme: light;
+}
+
+.dark {
+  --gain: #53c556;
+  --loss: #ef6a6b;
+  --accent: #338ced;
+  color-scheme: dark;
+}
+
 body {
-  @apply bg-gray-50 text-gray-900 min-h-screen dark:bg-gray-950 dark:text-gray-100;
+  @apply min-h-screen bg-[#f9f9f9] text-[#191919] antialiased dark:bg-[#0b0b0b] dark:text-[#efefef];
+  font-feature-settings: 'tnum' 1;
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl border border-black/10 bg-white dark:border-white/10 dark:bg-[#191919];
+  }
+  .muted {
+    @apply text-[#666666] dark:text-[#9c9c9c];
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-black/10 bg-white px-3 py-1.5 text-sm font-medium
+      hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/10 dark:bg-[#191919] dark:hover:bg-white/[0.06];
+  }
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#257de0] px-3 py-1.5 text-sm font-medium text-white
+      hover:bg-[#2370cd] disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1 text-sm hover:bg-black/[0.05] dark:hover:bg-white/[0.08];
+  }
+  .input {
+    @apply rounded-lg border border-black/15 bg-white px-2.5 py-1.5 text-sm outline-none focus:border-[#257de0] focus:ring-2 focus:ring-[#257de0]/25
+      dark:border-white/15 dark:bg-[#111111];
+  }
+  .th {
+    @apply whitespace-nowrap px-3 py-2 text-left text-xs font-medium text-[#666666] dark:text-[#9c9c9c];
+  }
+  .td {
+    @apply whitespace-nowrap px-3 py-2;
+  }
 }

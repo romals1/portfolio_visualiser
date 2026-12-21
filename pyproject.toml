@@ -1,14 +1,21 @@
+[tool.ruff]
+line-length = 110
+
 [tool.ruff.lint]
 # Project-level overrides on top of the global select = ["ALL"]
 ignore = [
     "ANN",      # type annotations not required for internal helpers
-    "PD901",    # `df` variable name is fine in pandas-heavy code
-    "PD010",    # unstack is idiomatic here; pivot_table would be less clear
-    "PLR2004",  # magic values in numerical algorithms are intentional
-    "C901",     # bisection solver is inherently complex
+    "D",        # docstrings are optional
+    "PLR2004",  # magic values are fine
     "EM101",    # inline exception messages are fine for this project
+    "EM102",
     "TRY003",   # same as EM101
-    "DTZ011",   # local time is sufficient for portfolio date tracking
     "COM812",   # trailing commas are optional style
-    "RUF005",   # set-unpacking vs concat — both are fine
+    "S101",     # asserts are fine in tests
+    "INP001",   # tests folder is not a package
+    "UP017",    # keep timezone.utc: works on any Python the host picks
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["backend/tests"]

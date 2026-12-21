@@ -5,72 +5,53 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-# Run the backend (from project root — relative imports in main.py require it)
-uvicorn backend.main:app --reload --port 8000
+# API (run from the repo root: imports are backend.*)
+python3 -m venv .venv && .venv/bin/pip install -r backend/requirements.txt pytest ruff
+.venv/bin/uvicorn backend.main:app --reload --port 8000
+.venv/bin/pytest                 # backend/tests
+.venv/bin/ruff check backend/
 
-# Run the frontend (separate terminal)
-cd frontend && npm run dev
-
-# Lint backend
-ruff check backend/
-
-# Tests
-pytest
-```
-
-Set up the backend environment with:
-
-```bash
-cd backend && python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
-```
-
-Set up the frontend with:
-
-```bash
+# Frontend
 cd frontend && npm install
+npm run dev                      # :5173, proxies /api to :8000 (or VITE_API_URL)
+npm test                         # vitest: src/lib/*.test.ts
+npm run build                    # tsc -b + vite build
 ```
+
+No `VITE_SUPABASE_*` env → local mode (no login, trades in localStorage). No `DATABASE_URL` → the API fetches prices but doesn't persist them.
 
 ## Architecture
 
-React + TypeScript + Vite frontend (`frontend/`) backed by a FastAPI + uvicorn API (`backend/`). The frontend proxies `/api` to `localhost:8000` in development via Vite config. **All portfolio computation is now client-side in TypeScript.**
+Supabase holds trades and a shared daily-price cache; the browser reads both directly (one RPC, RLS-protected) and does all computation; the FastAPI service only fetches missing prices from Yahoo and writes them back. Pushing to `main` deploys both Render services (`render.yaml`).
+
+### Database (`supabase/migrations/`, current model in `0006_v2.sql`)
+
+- `trades`: one row per buy/sell. `exchange` 'US' | 'ASX', `currency` 'USD' | 'AUD' (price and fees in it), `quantity` always positive, `account` (e.g. 'Superhero', 'IBKR'), `source` ('manual' | 'csv' | 'ibkr' | 'legacy'), `external_id` (broker trade id, unique per user, e.g. 'ibkr:123'; inserts use upsert with ignoreDuplicates). Owner-only RLS.
+- `price_symbols` / `prices` / `price_events`: keyed by Yahoo symbol ('VOO', 'CBA.AX', 'AUDUSD=X'). Closes are split-adjusted, not dividend-adjusted; events are dividends (cash per share) and splits (ratio). Readable by any signed-in user; written only by the API (service connection, bypasses RLS).
+- `load_portfolio(p_symbols, p_since)`: trades + symbol meta + bars newer than `p_since[symbol]` + events, for the user's trade symbols plus `p_symbols` (benchmarks, FX).
+- `user_transaction_rows` etc. are the v1 tables; `0007` copied them into `trades` (source 'legacy', account null). Not read by v2.
 
 ### Backend (`backend/`)
 
-Thin API for price fetching and CSV parsing. One-way pipeline: routers call services; services never call routers.
-
-- **`services/data.py`** — `load_transactions()` auto-detects CSV format ("superhero", "ib", "manual") and returns a normalised DataFrame in the trade's native currency (AUD for ASX, USD for US). DIV rows from user CSVs are kept but stripped of quantity/price; dividends from Yahoo Finance are the authoritative source.
-- **`services/prices.py`** — `fetch_one_price_series()` fetches adjusted daily close from yfinance. Returns tz-naive Series in the ticker's local currency (ASX prices stay in AUD); raises `RuntimeError` on empty/all-NaN data. `end` param is exclusive; callers pass `last_date + 1 day`. Thread-safe price cache: 6 h TTL on successes, 5 min backoff on failures.
-- **`services/auth.py`** — Supabase client factory from `SUPABASE_URL` / `SUPABASE_ANON_KEY` env vars.
-- **`routers/auth.py`** — `POST /api/auth/login`, `/register`, `/logout`. Auth is skipped gracefully if Supabase env vars are absent.
-- **`routers/portfolio.py`** — `POST /api/transactions/parse` (multipart CSV upload), `POST /api/prices` (fetch prices for multiple tickers), `POST /api/portfolio/clear-cache` (clear price cache).
+- `main.py`: `GET /api/health`, `POST /api/prices/refresh {symbols: [{symbol, from}]}` → `{fetched_at, results: {symbol: {currency, timezone, bars: {d, c}, events, quote} | {error}}}`; saves results to the DB in a background task.
+- `yahoo.py`: Yahoo chart API via curl_cffi (Chrome impersonation), concurrent; dates in the exchange's time zone; `quote` is the latest regular-market price/time (live during the session).
+- `db.py`: psycopg2 pool + upserts (`history_from` only widens; errors keep the old range).
 
 ### Frontend (`frontend/src/`)
 
-- **`App.tsx`** — auth state (localStorage token), transaction state, compute orchestration.
-- **`components/Auth.tsx`** — login/register form; calls `/api/auth/login` or `/api/auth/register`.
-- **`components/FileUpload.tsx`** — drag-and-drop multi-CSV uploader; calls `POST /api/transactions/parse`.
-- **`components/TransactionTable.tsx`** — controlled editable table; add/delete rows, CSV download.
-- **`components/ChartArea.tsx`** — chart controls (view, metric, range, rolling window, benchmarks) + Compute button.
-- **`components/PortfolioChart.tsx`** — Plotly chart. Rolling annualised return is computed client-side. Benchmark prices are scaled to the first portfolio's initial value.
-- **`lib/computation.ts`** — core portfolio computation engine: groups transactions by portfolio/currency, batches price fetch via `/api/prices` (also fetching `AUDUSD=X` whenever native and display currencies differ), aligns cashflows to price-bar dates using `alignToAxis()`, and applies per-date FX to convert native-currency positions / cashflows / dividends into the user-selected display currency. Result includes both the per-bar series (`capital_return`, `dividend_return`) and a "pure" decomposition (`capital_return_pure`, `dividend_return_pure`, `fx_return`) computed at a single static today's-FX scalar — these three sum to `net_return` and let the breakdown chart show instrument P&L separately from FX P&L. `displayCurrency` is a parameter; result is tagged with it.
-- **`api/client.ts`** — axios instance; attaches `Authorization: Bearer <token>` from localStorage on every request.
+- `lib/useData.ts`: load order. Render the localStorage snapshot → `store.load()` (RPC) → `planRefresh()` → `fetchPrices()` for missing/stale symbols only → merge, save snapshot. Re-checks every 5 min and on tab focus.
+- `lib/sync.ts`: pure merge/plan helpers (`planRefresh`, `applyLoad`, `applyRefresh`, split refetch). `lib/markets.ts`: Yahoo symbol mapping (`priceSymbol`), market sessions, `isMarketOpen`, `isStale` (market-hours aware; errors back off 24 h).
+- `lib/store.ts`: `TradeStore` (`cloudStore` = Supabase, `localStore` = localStorage) + snapshot cache (`pv:cache:v1:<user>`).
+- `lib/compute.ts`: `computePortfolio(trades, market, displayCurrency, benchmarks)` → per-date `Line`s (value, pnl, flowIn, flowOut, dividends) for the total, each holding and each benchmark. Quantities are restated by later splits; dividends use the previous close's holding; FX goes through USD (`XXXUSD=X`). A benchmark line replays the same cash flows into the benchmark (its dividends paid out as cash). Works on any subset of trades.
+- `lib/metrics.ts`: TWR index (buys at start of day, sales/dividends at end), ranges and baselines, range stats, benchmark-relative stats, period buckets. `lib/views.ts`: chart/table shapes.
+- `lib/parsers.ts` + `lib/csv.ts`: Superhero / IBKR / manual CSV → `NewTrade[]`, and `tradesToCsv`.
+- `components/`: `Dashboard` (header, banners, tabs; chart tab is the default), `ChartTab` (net return vs benchmark, P&L by period bars, metrics), `HoldingsTab`, `TradesTab`, `ImportDialog` (duplicate detection), `Plot` (thin Plotly wrapper, basic bundle loaded lazily), `chartTheme` (fixed categorical palette, light/dark).
 
-### Data contract
+### Extension points
 
-- Transactions DataFrame columns: `date` (tz-naive datetime64), `ticker` / `action` (uppercase str), `quantity` (abs float), `price`, `fees` (default 0.0), `exchange` ("ASX"/"US"), `currency` ("AUD"/"USD"), `net_amount`. `price`, `fees`, and `net_amount` are in the trade's native currency — FX conversion to the display currency happens client-side at compute time.
-- Prices/dividends DataFrames: tz-naive DatetimeIndex, one column per ticker symbol, values in the ticker's local currency.
-
-### Input CSV format
-
-| column   | required | notes                             |
-| -------- | -------- | --------------------------------- |
-| date     | yes      | YYYY-MM-DD                        |
-| ticker   | yes      | e.g. AAPL                         |
-| action   | yes      | BUY / SELL / DIV                  |
-| quantity | yes      | number of shares                  |
-| price    | yes      | per-share price in local currency |
-| fees     | no       | defaults to 0                     |
-| exchange | yes      | ASX or US                         |
+- **Tags:** add `tags(id, user_id, name, color, rule jsonb)` + `trade_tags(trade_id, tag_id)` (owner RLS) and return them from `load_portfolio`; filter trades by tag and pass the subset to `computePortfolio` (it already handles any subset). Auto-tag rules can match on account, exchange, date ranges.
+- **Live prices:** the API already returns `quote` and `isMarketOpen()` exists; append the quote as today's bar while the market is open (it is replaced by the close later because refreshes upsert by date).
+- **IBKR sync:** write trades with `source = 'ibkr'`, `account = 'IBKR'`, `external_id = 'ibkr:<tradeID>'` and upsert with ignore-duplicates. Legacy rows have no `external_id`, so match them on date/ticker/side/quantity/price before inserting.
 
 ### Agent instructions
 
@@ -82,3 +63,6 @@ Always output with succinct language.
 When running commands that may produce large output such as running tests, checks, or builds, always pipe stdout and stderr to a temporary file and only read it if necessary. Always delete the file when done.
 Do not output diffs unless absolutely necessary to explain something.
 For any tasks where you need to retry or do something differently, always add an instruction bullet point below this line to remember next time.
+- Edit JSON files (package.json) with a real editor or the Edit tool, not `sed` line deletes: removing the last entry leaves a trailing comma.
+- In SQL, parenthesise jsonb operators: `(r->'trades'->0) - 'id'`, not `r->'trades'->0 - 'id'`.
+- Another dev server may already hold port 5173 or 8000: start local test servers on other ports with `--strictPort`, and set `FRONTEND_URL` on the API to the test origin for CORS.

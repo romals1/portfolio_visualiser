@@ -1,87 +1,63 @@
 # Portfolio Returns Viz
 
-A React + FastAPI app that visualises personal stock portfolio returns. Upload brokerage CSV exports, edit transactions, and explore portfolio value, net return, rolling return, and dividend/capital breakdown over time — with benchmark overlays and multi-portfolio support.
+Visualises a personal share portfolio (ASX and US): holdings, trades, net return and time-weighted return against a benchmark (VOO by default), P&L by week / month / quarter / year, and benchmark metrics (beta, alpha, tracking error, ...). Trades come from CSV uploads (Superhero, Interactive Brokers, or this app's own CSV) or are entered by hand.
 
-## Architecture
+## How it works
 
 ```
-backend/   FastAPI API (Python)
-frontend/  React + TypeScript + Vite UI
+browser ──(1 RPC: trades + stored prices)──▶ Supabase Postgres (RLS)
+   │                                              ▲
+   └──(only missing / stale symbols)──▶ FastAPI ──┘ upserts what it fetched
+                                         │
+                                         └──▶ Yahoo Finance chart API
 ```
 
-**Backend pipeline** (`backend/services/`):
-- `data.py` — parses Superhero (AUS/US), Interactive Brokers, and manual CSV formats into a normalised DataFrame
-- `prices.py` — thin yfinance wrapper; returns tz-naive daily-close Series, raises `RuntimeError` on missing data
-- `computation.py` — builds cumulative positions, portfolio value, net/capital/dividend returns, and AUD→USD conversion; thread-safe price cache (6 h TTL, 5 min failure backoff)
+- **Instant start:** the last snapshot (trades + prices) is cached in `localStorage` and rendered before any request.
+- **One load:** `load_portfolio()` (a Postgres function) returns the user's trades and the stored daily closes they need in one round trip, only bars newer than what the browser already has.
+- **Only what's missing:** the browser works out which symbols are stale (market-hours aware) and asks the API for just those; the API fetches them from Yahoo concurrently and saves them for next time. Benchmarks and FX rates go through the same path, so VOO costs nothing extra.
+- **All maths in the browser** (`frontend/src/lib/compute.ts`, `metrics.ts`): positions, splits, dividends, FX via USD, P&L, TWR, benchmark mirroring.
 
-**Frontend** (`frontend/src/`):
-- `components/Auth.tsx` — Supabase login/register
-- `components/FileUpload.tsx` — drag-and-drop multi-file CSV upload
-- `components/TransactionTable.tsx` — editable table with add/delete rows and CSV download
-- `components/ChartArea.tsx` — view / metric / range / rolling-window / benchmark controls
-- `components/PortfolioChart.tsx` — Plotly chart (portfolio value, net return, rolling annualised return, return breakdown)
+## Layout
+
+```
+backend/              FastAPI price service (main.py, yahoo.py, db.py) + pytest tests
+frontend/             React + TypeScript + Vite + Tailwind, Plotly (basic bundle, lazy-loaded)
+supabase/migrations/  Database schema, applied in order (0006 is the current model)
+```
 
 ## Local development
 
-**Backend**
-
 ```bash
-cd backend
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn main:app --reload --port 8000
+# API (from the repo root)
+python3 -m venv .venv && .venv/bin/pip install -r backend/requirements.txt pytest ruff
+.venv/bin/uvicorn backend.main:app --reload --port 8000
+
+# Frontend (separate terminal)
+cd frontend && npm install && npm run dev   # http://localhost:5173, proxies /api to :8000
 ```
 
-**Frontend** (separate terminal)
+Without `VITE_SUPABASE_URL` / `VITE_SUPABASE_ANON_KEY` the frontend runs in **local mode**: no login, trades saved in the browser. Without `DATABASE_URL` the API still serves prices but doesn't store them.
+
+Checks:
 
 ```bash
-cd frontend
-npm install
-npm run dev     # proxies /api → localhost:8000
+cd frontend && npm test && npm run build    # vitest + typecheck + production build
+.venv/bin/pytest && .venv/bin/ruff check backend/
 ```
 
-App runs at `http://localhost:5173`.
+## CSV formats
 
-### Auth
+- **Superhero** transaction exports (ASX or US is detected; dividend rows are skipped, Yahoo provides dividends).
+- **Interactive Brokers** trade CSVs (stocks only; `TradeID` becomes `external_id`, so re-imports don't duplicate).
+- **This app's CSV** (Trades → Download CSV): `date,ticker,action,quantity,price,fees,exchange,currency,account`, with `exchange` `ASX` or `US` and prices/fees in the trade's currency.
 
-Auth is gated on whether Supabase is configured. Leave `VITE_SUPABASE_URL` / `VITE_SUPABASE_ANON_KEY` (frontend) and `SUPABASE_URL` / `SUPABASE_ANON_KEY` (backend) **unset** for local dev — the login screen is skipped and the app loads straight into the upload UI. Set them to enable login/register (e.g. in deployed environments).
+## Deployment (Render + Supabase)
 
-## Input CSV format
+`render.yaml` describes the two services; pushing to `main` deploys both.
 
-| column   | required | notes                             |
-| -------- | -------- | --------------------------------- |
-| date     | yes      | YYYY-MM-DD                        |
-| ticker   | yes      | e.g. AAPL                         |
-| action   | yes      | BUY / SELL / DIV                  |
-| quantity | yes      | number of shares                  |
-| price    | yes      | per-share price in local currency |
-| fees     | no       | defaults to 0                     |
-| exchange | yes      | ASX or US                         |
+| Service | Env vars |
+|---|---|
+| `portfolio-api` (Python, free plan: sleeps after 15 min idle) | `DATABASE_URL` (Supabase Postgres connection string), `FRONTEND_URL` (for CORS) |
+| `portfolio-frontend` (static) | `VITE_API_URL`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` (baked in at build time) |
 
-Supported upload formats: **Superhero** (auto-detects ASX vs US), **Interactive Brokers** trade confirmations, **manual** (the format above).
-
-## Deployment (Render)
-
-Two services defined in `render.yaml`:
-
-| Service | Type | Description |
-|---|---|---|
-| `portfolio-api` | Python web (free) | FastAPI + uvicorn |
-| `portfolio-frontend` | Static site | Vite build |
-
-**Environment variables to set:**
-
-`portfolio-api`:
-- `SUPABASE_URL` and `SUPABASE_ANON_KEY` — from your Supabase project settings
-- `FRONTEND_URL` — URL of the deployed frontend (e.g. `https://portfolio-frontend.onrender.com`) for CORS
-
-`portfolio-frontend`:
-- `VITE_API_URL` — URL of the deployed API (e.g. `https://portfolio-api.onrender.com`)
-
-> `VITE_API_URL` is baked in at build time — redeploy the frontend after changing it.
-
-## Linting
-
-```bash
-ruff check backend/
-```
+Apply new files in `supabase/migrations/` to the Supabase project before deploying code that needs them.
