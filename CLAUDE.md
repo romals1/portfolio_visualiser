@@ -68,3 +68,4 @@ For any tasks where you need to retry or do something differently, always add an
 - Edit JSON files (package.json) with a real editor or the Edit tool, not `sed` line deletes: removing the last entry leaves a trailing comma.
 - In SQL, parenthesise jsonb operators: `(r->'trades'->0) - 'id'`, not `r->'trades'->0 - 'id'`.
 - Another dev server may already hold port 5173 or 8000: start local test servers on other ports with `--strictPort`, and set `FRONTEND_URL` on the API to the test origin for CORS.
+- In a shallow single-branch clone, fetch main with an explicit refspec (`git fetch --depth=20 origin +refs/heads/main:refs/remotes/origin/main`); after a rebase, push with `--force-with-lease=<branch>:<old sha>` (plain `--force-with-lease` reports stale info).
