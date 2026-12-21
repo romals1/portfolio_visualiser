@@ -5,12 +5,11 @@ services:
     env: python
     buildCommand: pip install -r backend/requirements.txt
     startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
     envVars:
-      - key: SUPABASE_URL
+      - key: DATABASE_URL # Supabase Postgres connection string (stores fetched prices)
         sync: false
-      - key: SUPABASE_ANON_KEY
-        sync: false
-      - key: FRONTEND_URL
+      - key: FRONTEND_URL # CORS origin of the static site
         sync: false
 
   - type: web
@@ -25,4 +24,8 @@ services:
         destination: /index.html
     envVars:
       - key: VITE_API_URL
+        sync: false
+      - key: VITE_SUPABASE_URL
+        sync: false
+      - key: VITE_SUPABASE_ANON_KEY
         sync: false
