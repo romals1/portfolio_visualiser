@@ -75,6 +75,11 @@ function wallClock(at: Date, timeZone: string): Wall {
   }
 }
 
+/** Calendar date of an instant in a time zone (YYYY-MM-DD). */
+export function localDate(at: Date, timeZone: string): string {
+  return wallClock(at, timeZone).date
+}
+
 function previousDay(date: string): { date: string; weekday: number } {
   const d = new Date(`${date}T00:00:00Z`)
   d.setUTCDate(d.getUTCDate() - 1)
