@@ -21,6 +21,8 @@ export interface DataState {
   links: TagLinks
   /** Something to show: from the cache or the first load. */
   ready: boolean
+  /** Trades have been loaded from the store at least once (not just the cache). */
+  loaded: boolean
   /** Loading trades and stored prices from Supabase. */
   syncing: boolean
   /** Symbols being fetched from Yahoo right now. */
@@ -47,6 +49,7 @@ export function usePortfolioData(store: TradeStore, user: string, benchmarks: st
       tags: cached?.tags ?? [],
       links: cached?.links ?? {},
       ready: Boolean(cached),
+      loaded: false,
       syncing: false,
       fetching: [],
       error: null,
@@ -113,6 +116,7 @@ export function usePortfolioData(store: TradeStore, user: string, benchmarks: st
         trades: sortTrades(res.trades),
         market,
         ready: true,
+        loaded: true,
         ...(res.tags ? { tags: res.tags, links: linksFromRows(res.trade_tags ?? []) } : { tags: s.tags, links: s.links }),
       }))
       save()
