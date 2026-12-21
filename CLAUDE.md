@@ -30,11 +30,14 @@ Supabase holds trades and a shared daily-price cache; the browser reads both dir
 - `price_symbols` / `prices` / `price_events`: keyed by Yahoo symbol ('VOO', 'CBA.AX', 'AUDUSD=X'). Closes are split-adjusted, not dividend-adjusted; events are dividends (cash per share) and splits (ratio). Readable by any signed-in user; written only by the API (service connection, bypasses RLS).
 - `tags` (name, color, `rule` jsonb: `{account, exchange, currency, ticker: string[], from, to}`, fields AND, values OR; null = manual only) + `trade_tags(trade_id, tag_id, user_id)` manual links. Owner RLS. Rules are evaluated in the browser, never materialised.
 - `load_portfolio(p_symbols, p_since)`: trades + tags + trade_tags + symbol meta + bars newer than `p_since[symbol]` + events, for the user's trade symbols plus `p_symbols` (benchmarks, FX).
+- `ibkr_settings`: one row per user (Flex token, 1-3 Flex Query IDs, `last_synced_at`). Owner-only RLS.
 - `user_transaction_rows` etc. are the v1 tables; `0007` copied them into `trades` (source 'legacy', account null). Not read by v2.
 
 ### Backend (`backend/`)
 
 - `main.py`: `GET /api/health`, `POST /api/prices/refresh {symbols: [{symbol, from}]}` → `{fetched_at, results: {symbol: {currency, timezone, bars: {d, c}, events, quote} | {error}}}`; saves results to the DB in a background task.
+- `main.py` also: `POST /api/ibkr/trades {token, query_ids, from_date?, to_date?}` → `{trades: [trades-table rows]}`. Stateless proxy to IBKR's Flex Web Service with the caller's token (IB has no CORS); 400 `{code, message}` for Flex errors, 503 when IB is still busy after retries.
+- `ibkr.py`: Flex client (SendRequest → GetStatement, retries "still generating"/throttle codes) and XML/CSV parser; stock executions only; `external_id = 'ibkr:<tradeID>'`.
 - `yahoo.py`: Yahoo chart API via curl_cffi (Chrome impersonation), concurrent; dates in the exchange's time zone; `quote` is the latest regular-market price/time (live during the session).
 - `db.py`: psycopg2 pool + upserts (`history_from` only widens; errors keep the old range).
 
@@ -47,13 +50,13 @@ Supabase holds trades and a shared daily-price cache; the browser reads both dir
 - `lib/metrics.ts`: TWR index (buys at start of day, sales/dividends at end), ranges and baselines, range stats, benchmark-relative stats, period buckets. `lib/views.ts`: chart/table shapes.
 - `lib/tags.ts`: rule matching and `allocateTags()`: buys get their own tags (rule matches + manual links); sells are split FIFO across the lots they close (per symbol and account, split-adjusted) and inherit those lots' tags, so any tag subset is a consistent portfolio. `tradesForTags()` gives the subset for the tag filter / comparison.
 - `lib/parsers.ts` + `lib/csv.ts`: Superhero / IBKR / manual CSV → `NewTrade[]`, and `tradesToCsv`.
+- `lib/importPlan.ts`: `planImport` duplicate detection (external_id, else date/ticker/side/quantity/price). `lib/ibkr.ts`: API call, `planSync` (also treats fills as duplicates when saved id-less rows for that day/ticker/side cover the quantity), `isSyncDue`. `lib/useIbkr.ts`: loads settings; once trades are loaded, auto-syncs every 4 h (checked every 30 min) and inserts only new trades. The first sync is never automatic: it's reviewed in `ImportDialog`'s Interactive Brokers panel, which sets `last_synced_at`.
 - `components/`: `Dashboard` (header, banners, tabs; chart tab is the default), `ChartTab` (net return vs benchmark, P&L by period bars, tag comparison, metrics), `TagsDialog` (tag list, rule editor, quick-add per account / US vs rest of world), `TagCompare` (one portfolio per tag: lines + stats vs benchmark), `HoldingsTab`, `TradesTab`, `ImportDialog` (duplicate detection), `Plot` (thin Plotly wrapper, basic bundle loaded lazily), `chartTheme` (fixed categorical palette, light/dark).
 
 ### Extension points
 
 - **Tags:** new rule fields go in `TagRule` (`lib/tags.ts`: `matchesRule`, `cleanRule`, `describeRule`) and the form in `TagsDialog`; no migration needed (rule is jsonb). The Dashboard tag filter (union of selected tags, `pv:tag-filter`) scopes stats, charts and holdings; the Trades tab always shows every trade.
 - **Live prices:** the API already returns `quote` and `isMarketOpen()` exists; append the quote as today's bar while the market is open (it is replaced by the close later because refreshes upsert by date).
-- **IBKR sync:** write trades with `source = 'ibkr'`, `account = 'IBKR'`, `external_id = 'ibkr:<tradeID>'` and upsert with ignore-duplicates. Legacy rows have no `external_id`, so match them on date/ticker/side/quantity/price before inserting.
 
 ### Agent instructions
 

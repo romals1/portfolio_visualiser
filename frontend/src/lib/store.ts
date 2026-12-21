@@ -1,5 +1,6 @@
 /** Where trades live (Supabase, or this browser in local mode) plus the localStorage cache. */
 import type { SupabaseClient } from '@supabase/supabase-js'
+import type { IbkrSettings } from './ibkr'
 import type { LoadResponse } from './sync'
 import { cleanRule, type NewTag, type Tag, type TagLinks } from './tags'
 import type { MarketData, NewTrade, Trade } from './types'
@@ -17,6 +18,10 @@ export interface TradeStore {
   deleteTag(id: string): Promise<void>
   /** Adds (on) or removes the manual link between each trade and the tag. */
   linkTag(tagId: string, tradeIds: string[], on: boolean): Promise<void>
+  /** Interactive Brokers Flex settings (see ibkr.ts); null when not connected. */
+  loadIbkr(): Promise<IbkrSettings | null>
+  /** Saves the settings, or disconnects with null. */
+  saveIbkr(settings: IbkrSettings | null): Promise<void>
 }
 
 export function normaliseTag(row: Record<string, unknown>): Tag {
@@ -120,6 +125,17 @@ export function cloudStore(client: SupabaseClient): TradeStore {
         if (error) throw new Error(error.message)
       }
     },
+    async loadIbkr() {
+      const { data, error } = await client.from('ibkr_settings').select('token,query_ids,last_synced_at').maybeSingle()
+      if (error) throw new Error(error.message)
+      return (data as IbkrSettings | null) ?? null
+    },
+    async saveIbkr(settings) {
+      const { error } = settings
+        ? await client.from('ibkr_settings').upsert(settings, { onConflict: 'user_id' })
+        : await client.from('ibkr_settings').delete().not('user_id', 'is', null)
+      if (error) throw new Error(error.message)
+    },
   }
 }
 
@@ -130,6 +146,8 @@ interface LocalTags {
   tags: Tag[]
   links: TagLinks
 }
+
+const LOCAL_IBKR = 'pv:local-ibkr'
 
 export function localStore(): TradeStore {
   const read = (): Trade[] => {
@@ -213,6 +231,17 @@ export function localStore(): TradeStore {
         else delete v.links[t]
       }
       writeTags(v)
+    },
+    async loadIbkr() {
+      try {
+        return JSON.parse(localStorage.getItem(LOCAL_IBKR) ?? 'null') as IbkrSettings | null
+      } catch {
+        return null
+      }
+    },
+    async saveIbkr(settings) {
+      if (settings) localStorage.setItem(LOCAL_IBKR, JSON.stringify(settings))
+      else localStorage.removeItem(LOCAL_IBKR)
     },
   }
 }

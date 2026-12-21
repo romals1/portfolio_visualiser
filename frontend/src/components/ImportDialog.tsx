@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react'
-import { money, number } from '../lib/format'
+import { money, number, relativeTime } from '../lib/format'
+import { fetchIbkrTrades, type IbkrSettings, parseQueryIds, planSync, SYNC_FILE, validateSettings } from '../lib/ibkr'
+import { type Candidate, planImport } from '../lib/importPlan'
 import { type CsvFormat, parseTradesCsv } from '../lib/parsers'
 import type { NewTrade, Trade } from '../lib/types'
 import { Modal } from './ui'
@@ -17,62 +19,21 @@ interface Parsed {
   error?: string
 }
 
-interface Candidate {
-  trade: NewTrade
-  file: string
-  duplicate: boolean
-}
-
 const FORMAT_LABEL: Record<CsvFormat, string> = { superhero: 'Superhero', ib: 'Interactive Brokers', manual: 'Trades CSV' }
-
-/** Same trade, compared loosely enough to survive rounding in different exports. */
-function tradeKey(t: Pick<Trade, 'date' | 'ticker' | 'exchange' | 'side' | 'quantity' | 'price'>): string {
-  return [t.date, t.ticker.toUpperCase(), t.exchange, t.side, t.quantity.toFixed(4), t.price.toFixed(3)].join('|')
-}
-
-/**
- * Marks rows that are already saved. Files are treated as overlapping views of one history: a trade
- * that appears n times in the busiest file is imported n times, minus the copies already saved.
- * Identical rows inside one file (e.g. partial fills) are kept.
- */
-export function planImport(files: Parsed[], existing: Trade[]): Candidate[] {
-  const saved = new Map<string, number>()
-  const ids = new Set(existing.map((t) => t.external_id).filter(Boolean))
-  for (const t of existing) saved.set(tradeKey(t), (saved.get(tradeKey(t)) ?? 0) + 1)
-
-  const busiest = new Map<string, number>()
-  for (const f of files) {
-    const counts = new Map<string, number>()
-    for (const t of f.trades) counts.set(tradeKey(t), (counts.get(tradeKey(t)) ?? 0) + 1)
-    for (const [k, n] of counts) busiest.set(k, Math.max(busiest.get(k) ?? 0, n))
-  }
-  const quota = new Map([...busiest].map(([k, n]) => [k, Math.max(0, n - (saved.get(k) ?? 0))]))
-
-  const out: Candidate[] = []
-  for (const f of files) {
-    for (const trade of f.trades) {
-      const k = tradeKey(trade)
-      let duplicate = Boolean(trade.external_id && ids.has(trade.external_id))
-      if (!duplicate) {
-        const left = quota.get(k) ?? 0
-        if (left > 0) quota.set(k, left - 1)
-        else duplicate = true
-      }
-      if (trade.external_id) ids.add(trade.external_id)
-      out.push({ trade, file: f.name, duplicate })
-    }
-  }
-  return out
-}
 
 export function ImportDialog({
   existing,
   onImport,
   onClose,
+  ibkr,
+  onSaveIbkr,
 }: {
   existing: Trade[]
   onImport: (rows: NewTrade[]) => Promise<Trade[]>
   onClose: () => void
+  /** Saved Interactive Brokers settings; undefined while loading. */
+  ibkr: IbkrSettings | null | undefined
+  onSaveIbkr: (settings: IbkrSettings | null) => Promise<void>
 }) {
   const [files, setFiles] = useState<LoadedFile[]>([])
   const [exchange, setExchange] = useState<'' | 'ASX' | 'US'>('')
@@ -82,6 +43,7 @@ export function ImportDialog({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
+  const [synced, setSynced] = useState<NewTrade[] | null>(null)
 
   const parsed = useMemo<Parsed[]>(
     () =>
@@ -95,7 +57,10 @@ export function ImportDialog({
       }),
     [files, exchange, account],
   )
-  const candidates = useMemo(() => planImport(parsed, existing), [parsed, existing])
+  const candidates = useMemo(
+    () => [...planImport(parsed, existing), ...(synced ? planSync(synced, existing) : [])],
+    [parsed, synced, existing],
+  )
   const chosen = (c: Candidate, i: number) => (c.duplicate ? include.has(i) : !skip.has(i))
   const toImport = candidates.filter(chosen)
   const duplicates = candidates.filter((c) => c.duplicate).length
@@ -123,7 +88,9 @@ export function ImportDialog({
     setBusy(true)
     setError(null)
     try {
-      await onImport(toImport.map((c) => c.trade))
+      if (toImport.length > 0) await onImport(toImport.map((c) => c.trade))
+      // Reviewed: from now on the dashboard syncs new IBKR trades on its own.
+      if (synced && ibkr) await onSaveIbkr({ ...ibkr, last_synced_at: new Date().toISOString() })
       onClose()
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -154,8 +121,19 @@ export function ImportDialog({
           <span className="muted">Superhero transaction exports, Interactive Brokers trade CSVs, or a CSV downloaded from this app</span>
         </label>
 
-        {files.length > 0 && (
+        <IbkrPanel
+          settings={ibkr}
+          onSave={onSaveIbkr}
+          onFetched={(trades) => {
+            setSynced(trades)
+            setSkip(new Set())
+            setInclude(new Set())
+          }}
+        />
+
+        {(files.length > 0 || synced) && (
           <>
+            {files.length > 0 && (
             <div className="flex flex-wrap items-end gap-3">
               <label className="text-sm">
                 <span className="muted mb-1 block text-xs">Market</span>
@@ -170,8 +148,21 @@ export function ImportDialog({
                 <input className="input w-52" placeholder="Default: Superhero / IBKR" value={account} onChange={(e) => setAccount(e.target.value)} />
               </label>
             </div>
+            )}
 
             <ul className="space-y-1 text-sm">
+              {synced && (
+                <li>
+                  <span className="font-medium">{SYNC_FILE}</span>
+                  <span className="muted">
+                    {' '}
+                    · Flex sync · {synced.length} trade{synced.length === 1 ? '' : 's'}
+                  </span>
+                  <button type="button" className="btn-ghost ml-1 px-1 py-0 text-xs" aria-label="Remove synced trades" onClick={() => setSynced(null)}>
+                    ✕
+                  </button>
+                </li>
+              )}
               {parsed.map((f) => (
                 <li key={f.name}>
                   <span className="font-medium">{f.name}</span>
@@ -248,11 +239,126 @@ export function ImportDialog({
           <button type="button" className="btn" onClick={onClose}>
             Cancel
           </button>
-          <button type="button" className="btn-primary" disabled={busy || toImport.length === 0} onClick={() => void submit()}>
-            {busy ? 'Importing…' : `Import ${toImport.length} trade${toImport.length === 1 ? '' : 's'}`}
+          <button type="button" className="btn-primary" disabled={busy || (toImport.length === 0 && !synced)} onClick={() => void submit()}>
+            {busy ? 'Importing…' : toImport.length === 0 ? 'Done' : `Import ${toImport.length} trade${toImport.length === 1 ? '' : 's'}`}
           </button>
         </div>
       </div>
     </Modal>
+  )
+}
+
+function IbkrPanel({
+  settings,
+  onSave,
+  onFetched,
+}: {
+  settings: IbkrSettings | null | undefined
+  onSave: (settings: IbkrSettings | null) => Promise<void>
+  onFetched: (trades: NewTrade[]) => void
+}) {
+  const [editing, setEditing] = useState(false)
+  const [token, setToken] = useState('')
+  const [ids, setIds] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [fetched, setFetched] = useState<number | null>(null)
+
+  if (settings === undefined) return null
+
+  const run = async (next: IbkrSettings) => {
+    setBusy(true)
+    setError(null)
+    try {
+      const trades = await fetchIbkrTrades(next)
+      if (next !== settings) await onSave(next)
+      setEditing(false)
+      setFetched(trades.length)
+      onFetched(trades)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const submit = () => {
+    const queryIds = parseQueryIds(ids)
+    const problem = validateSettings(token, queryIds)
+    if (problem) setError(problem)
+    else void run({ token: token.trim(), query_ids: queryIds, last_synced_at: settings?.last_synced_at ?? null })
+  }
+
+  const startEditing = () => {
+    setToken(settings?.token ?? '')
+    setIds(settings?.query_ids.join(', ') ?? '')
+    setError(null)
+    setEditing(true)
+  }
+
+  return (
+    <div className="rounded-xl border border-black/10 px-4 py-3 text-sm dark:border-white/10">
+      {!editing && settings && (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="mr-auto">
+            <span className="font-medium">Interactive Brokers</span>
+            <span className="muted">
+              {' '}
+              · {settings.last_synced_at ? `synced ${relativeTime(settings.last_synced_at, Date.now())}, checks for new trades every few hours` : 'connected, review the first sync below'}
+              {fetched !== null && ` · fetched ${fetched} trade${fetched === 1 ? '' : 's'}`}
+            </span>
+          </span>
+          <button type="button" className="btn" disabled={busy} onClick={() => void run(settings)}>
+            {busy ? 'Fetching…' : 'Fetch trades'}
+          </button>
+          <button type="button" className="btn-ghost" onClick={startEditing}>
+            Edit
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => void onSave(null).catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))}
+          >
+            Disconnect
+          </button>
+        </div>
+      )}
+      {!editing && !settings && (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="mr-auto">
+            <span className="font-medium">Interactive Brokers</span>
+            <span className="muted"> · sync trades automatically with a Flex Web Service token</span>
+          </span>
+          <button type="button" className="btn" onClick={startEditing}>
+            Connect
+          </button>
+        </div>
+      )}
+      {editing && (
+        <div className="space-y-3">
+          <p className="muted">
+            In IBKR Client Portal, create an Activity Flex Query (Trades section, Executions, XML) and optionally a Trade
+            Confirmation Flex Query for same-day trades, then enable Flex Web Service under Settings to get a token.
+          </p>
+          <div className="flex flex-wrap items-end gap-3">
+            <label>
+              <span className="muted mb-1 block text-xs">Flex token</span>
+              <input className="input w-64" type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} />
+            </label>
+            <label>
+              <span className="muted mb-1 block text-xs">Flex Query IDs</span>
+              <input className="input w-52" placeholder="123456, 654321" value={ids} onChange={(e) => setIds(e.target.value)} />
+            </label>
+            <button type="button" className="btn-primary" disabled={busy} onClick={submit}>
+              {busy ? 'Fetching…' : 'Save and fetch trades'}
+            </button>
+            <button type="button" className="btn-ghost" onClick={() => setEditing(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {error && <p className="mt-2 text-loss">{error}</p>}
+    </div>
   )
 }

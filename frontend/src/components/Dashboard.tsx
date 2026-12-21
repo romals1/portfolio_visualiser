@@ -7,6 +7,7 @@ import type { TradeStore } from '../lib/store'
 import { allocateTags, tradesForTags } from '../lib/tags'
 import type { DisplayCurrency } from '../lib/types'
 import { usePortfolioData } from '../lib/useData'
+import { useIbkrSync } from '../lib/useIbkr'
 import { ChartTab } from './ChartTab'
 import { HoldingsTab } from './HoldingsTab'
 import { ImportDialog } from './ImportDialog'
@@ -48,6 +49,7 @@ export function Dashboard({
   const [tagFilter, setTagFilter] = useStoredState<string[]>('pv:tag-filter', [], isSymbolList)
   const [dismissed, setDismissed] = useState<string | null>(null)
   const data = usePortfolioData(store, user, benchmarks, currency)
+  const ibkr = useIbkrSync(store, data)
   const now = useNow(30_000)
 
   const allocated = useMemo(
@@ -86,10 +88,11 @@ export function Dashboard({
   let status: React.ReactNode = null
   if (!data.ready) status = 'Loading your portfolio…'
   else if (data.syncing) status = 'Syncing…'
+  else if (ibkr.running) status = 'Checking Interactive Brokers…'
   else if (data.fetching.length > 0) status = `Updating ${data.fetching.length} price${data.fetching.length === 1 ? '' : 's'}…`
   else if (lastFetch) status = `Prices updated ${relativeTime(lastFetch, now)}`
 
-  const busy = !data.ready || data.syncing || data.fetching.length > 0
+  const busy = !data.ready || data.syncing || ibkr.running || data.fetching.length > 0
 
   return (
     <div className="mx-auto max-w-7xl px-3 pb-16 sm:px-6">
@@ -154,6 +157,19 @@ export function Dashboard({
             <button type="button" className="underline" onClick={() => void data.refreshPrices()}>
               Try again
             </button>
+          </Banner>
+        )}
+        {ibkr.error && (
+          <Banner tone="warn" onClose={ibkr.dismiss}>
+            Couldn’t sync Interactive Brokers: {ibkr.error}{' '}
+            <button type="button" className="underline" onClick={() => setImporting(true)}>
+              Settings
+            </button>
+          </Banner>
+        )}
+        {ibkr.added !== null && ibkr.added > 0 && (
+          <Banner tone="info" onClose={ibkr.dismiss}>
+            Added {ibkr.added} new trade{ibkr.added === 1 ? '' : 's'} from Interactive Brokers.
           </Banner>
         )}
         {(missing.length > 0 || failed.length > 0) && dismissed !== `missing:${missingKey}` && (
@@ -228,10 +244,10 @@ export function Dashboard({
         ) : data.trades.length === 0 && tab !== 'trades' ? (
           <div className="card flex flex-col items-center gap-3 px-6 py-16 text-center">
             <p className="font-medium">No trades yet</p>
-            <p className="max-w-md text-sm muted">Import a CSV from Superhero or Interactive Brokers, or add trades by hand.</p>
+            <p className="max-w-md text-sm muted">Import a CSV from Superhero, connect Interactive Brokers, or add trades by hand.</p>
             <div className="flex gap-2">
               <button type="button" className="btn-primary" onClick={() => setImporting(true)}>
-                Import CSV
+                Import trades
               </button>
               <button type="button" className="btn" onClick={() => setTab('trades')}>
                 Add a trade
@@ -274,7 +290,15 @@ export function Dashboard({
           onClose={() => setManagingTags(false)}
         />
       )}
-      {importing && <ImportDialog existing={data.trades} onImport={data.addTrades} onClose={() => setImporting(false)} />}
+      {importing && (
+        <ImportDialog
+          existing={data.trades}
+          onImport={data.addTrades}
+          onClose={() => setImporting(false)}
+          ibkr={ibkr.settings}
+          onSaveIbkr={ibkr.save}
+        />
+      )}
     </div>
   )
 }
