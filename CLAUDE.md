@@ -24,11 +24,12 @@ No `VITE_SUPABASE_*` env → local mode (no login, trades in localStorage). No `
 
 Supabase holds trades and a shared daily-price cache; the browser reads both directly (one RPC, RLS-protected) and does all computation; the FastAPI service only fetches missing prices from Yahoo and writes them back. Pushing to `main` deploys both Render services (`render.yaml`).
 
-### Database (`supabase/migrations/`, current model in `0006_v2.sql`)
+### Database (`supabase/migrations/`, current model in `0006_v2.sql` + `0008_tags.sql`)
 
 - `trades`: one row per buy/sell. `exchange` 'US' | 'ASX', `currency` 'USD' | 'AUD' (price and fees in it), `quantity` always positive, `account` (e.g. 'Superhero', 'IBKR'), `source` ('manual' | 'csv' | 'ibkr' | 'legacy'), `external_id` (broker trade id, unique per user, e.g. 'ibkr:123'; inserts use upsert with ignoreDuplicates). Owner-only RLS.
 - `price_symbols` / `prices` / `price_events`: keyed by Yahoo symbol ('VOO', 'CBA.AX', 'AUDUSD=X'). Closes are split-adjusted, not dividend-adjusted; events are dividends (cash per share) and splits (ratio). Readable by any signed-in user; written only by the API (service connection, bypasses RLS).
-- `load_portfolio(p_symbols, p_since)`: trades + symbol meta + bars newer than `p_since[symbol]` + events, for the user's trade symbols plus `p_symbols` (benchmarks, FX).
+- `tags` (name, color, `rule` jsonb: `{account, exchange, currency, ticker: string[], from, to}`, fields AND, values OR; null = manual only) + `trade_tags(trade_id, tag_id, user_id)` manual links. Owner RLS. Rules are evaluated in the browser, never materialised.
+- `load_portfolio(p_symbols, p_since)`: trades + tags + trade_tags + symbol meta + bars newer than `p_since[symbol]` + events, for the user's trade symbols plus `p_symbols` (benchmarks, FX).
 - `user_transaction_rows` etc. are the v1 tables; `0007` copied them into `trades` (source 'legacy', account null). Not read by v2.
 
 ### Backend (`backend/`)
@@ -44,12 +45,13 @@ Supabase holds trades and a shared daily-price cache; the browser reads both dir
 - `lib/store.ts`: `TradeStore` (`cloudStore` = Supabase, `localStore` = localStorage) + snapshot cache (`pv:cache:v1:<user>`).
 - `lib/compute.ts`: `computePortfolio(trades, market, displayCurrency, benchmarks)` → per-date `Line`s (value, pnl, flowIn, flowOut, dividends) for the total, each holding and each benchmark. Quantities are restated by later splits; dividends use the previous close's holding; FX goes through USD (`XXXUSD=X`). A benchmark line replays the same cash flows into the benchmark (its dividends paid out as cash). Works on any subset of trades.
 - `lib/metrics.ts`: TWR index (buys at start of day, sales/dividends at end), ranges and baselines, range stats, benchmark-relative stats, period buckets. `lib/views.ts`: chart/table shapes.
+- `lib/tags.ts`: rule matching and `allocateTags()`: buys get their own tags (rule matches + manual links); sells are split FIFO across the lots they close (per symbol and account, split-adjusted) and inherit those lots' tags, so any tag subset is a consistent portfolio. `tradesForTags()` gives the subset for the tag filter / comparison.
 - `lib/parsers.ts` + `lib/csv.ts`: Superhero / IBKR / manual CSV → `NewTrade[]`, and `tradesToCsv`.
-- `components/`: `Dashboard` (header, banners, tabs; chart tab is the default), `ChartTab` (net return vs benchmark, P&L by period bars, metrics), `HoldingsTab`, `TradesTab`, `ImportDialog` (duplicate detection), `Plot` (thin Plotly wrapper, basic bundle loaded lazily), `chartTheme` (fixed categorical palette, light/dark).
+- `components/`: `Dashboard` (header, banners, tabs; chart tab is the default), `ChartTab` (net return vs benchmark, P&L by period bars, tag comparison, metrics), `TagsDialog` (tag list, rule editor, quick-add per account / US vs rest of world), `TagCompare` (one portfolio per tag: lines + stats vs benchmark), `HoldingsTab`, `TradesTab`, `ImportDialog` (duplicate detection), `Plot` (thin Plotly wrapper, basic bundle loaded lazily), `chartTheme` (fixed categorical palette, light/dark).
 
 ### Extension points
 
-- **Tags:** add `tags(id, user_id, name, color, rule jsonb)` + `trade_tags(trade_id, tag_id)` (owner RLS) and return them from `load_portfolio`; filter trades by tag and pass the subset to `computePortfolio` (it already handles any subset). Auto-tag rules can match on account, exchange, date ranges.
+- **Tags:** new rule fields go in `TagRule` (`lib/tags.ts`: `matchesRule`, `cleanRule`, `describeRule`) and the form in `TagsDialog`; no migration needed (rule is jsonb). The Dashboard tag filter (union of selected tags, `pv:tag-filter`) scopes stats, charts and holdings; the Trades tab always shows every trade.
 - **Live prices:** the API already returns `quote` and `isMarketOpen()` exists; append the quote as today's bar while the market is open (it is replaced by the close later because refreshes upsert by date).
 - **IBKR sync:** write trades with `source = 'ibkr'`, `account = 'IBKR'`, `external_id = 'ibkr:<tradeID>'` and upsert with ignore-duplicates. Legacy rows have no `external_id`, so match them on date/ticker/side/quantity/price before inserting.
 

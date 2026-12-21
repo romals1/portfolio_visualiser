@@ -1,6 +1,7 @@
 /** Pure helpers for keeping the local market data cache in step with Supabase and Yahoo. */
 import type { RefreshResponse } from './api'
 import { isStale, priceSymbol, usdRateSymbol } from './markets'
+import type { Tag } from './tags'
 import type { Bars, MarketData, PriceEvent, SymbolMeta, Trade } from './types'
 
 export function addDays(date: string, days: number): string {
@@ -30,6 +31,9 @@ function upsertEvents(old: PriceEvent[] | undefined, fresh: PriceEvent[]): Price
 /** Shape returned by the load_portfolio RPC. */
 export interface LoadResponse {
   trades: Trade[]
+  /** Absent from stores or RPC versions without tags. */
+  tags?: Tag[]
+  trade_tags?: { trade_id: string; tag_id: string }[]
   symbols: SymbolMeta[]
   bars: Record<string, Bars>
   events: (PriceEvent & { symbol: string })[]

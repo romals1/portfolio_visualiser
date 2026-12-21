@@ -4,12 +4,14 @@ import { relativeTime } from '../lib/format'
 import { twrIndex } from '../lib/metrics'
 import { oneOf, useStoredState, useTheme } from '../lib/prefs'
 import type { TradeStore } from '../lib/store'
+import { allocateTags, tradesForTags } from '../lib/tags'
 import type { DisplayCurrency } from '../lib/types'
 import { usePortfolioData } from '../lib/useData'
 import { ChartTab } from './ChartTab'
 import { HoldingsTab } from './HoldingsTab'
 import { ImportDialog } from './ImportDialog'
 import { StatsBar } from './StatsBar'
+import { TagChip, TagsDialog } from './TagsDialog'
 import { TradesTab } from './TradesTab'
 import { Banner, Segmented, Spinner } from './ui'
 
@@ -42,13 +44,25 @@ export function Dashboard({
   const [benchmarks, setBenchmarks] = useStoredState<string[]>('pv:benchmarks', ['VOO'], isSymbolList)
   const [tab, setTab] = useState<Tab>('chart')
   const [importing, setImporting] = useState(false)
+  const [managingTags, setManagingTags] = useState(false)
+  const [tagFilter, setTagFilter] = useStoredState<string[]>('pv:tag-filter', [], isSymbolList)
   const [dismissed, setDismissed] = useState<string | null>(null)
   const data = usePortfolioData(store, user, benchmarks, currency)
   const now = useNow(30_000)
 
+  const allocated = useMemo(
+    () => allocateTags(data.trades, data.tags, data.links, data.market),
+    [data.trades, data.tags, data.links, data.market],
+  )
+  // Ignore filter entries for tags that no longer exist.
+  const activeFilter = useMemo(() => tagFilter.filter((id) => data.tags.some((g) => g.id === id)), [tagFilter, data.tags])
+  const scoped = useMemo(
+    () => (activeFilter.length ? tradesForTags(allocated, activeFilter) : data.trades),
+    [activeFilter, allocated, data.trades],
+  )
   const portfolio = useMemo(
-    () => computePortfolio(data.trades, data.market, currency, benchmarks),
-    [data.trades, data.market, currency, benchmarks],
+    () => computePortfolio(scoped, data.market, currency, benchmarks),
+    [scoped, data.market, currency, benchmarks],
   )
   const index = useMemo(() => (portfolio ? twrIndex(portfolio.total) : []), [portfolio])
 
@@ -102,6 +116,9 @@ export function Dashboard({
           value={currency}
           onChange={setCurrency}
         />
+        <button type="button" className="btn" onClick={() => setManagingTags(true)}>
+          Tags
+        </button>
         <button type="button" className="btn-ghost" onClick={toggle} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}>
           {theme === 'dark' ? '☀' : '☾'}
         </button>
@@ -147,6 +164,38 @@ export function Dashboard({
         )}
       </div>
 
+      {data.tags.length > 0 && data.trades.length > 0 && (
+        <div className="mt-4 flex flex-wrap items-center gap-1.5" role="group" aria-label="Show trades tagged">
+          <span className="mr-1 text-xs muted">Show</span>
+          <button
+            type="button"
+            aria-pressed={activeFilter.length === 0}
+            onClick={() => setTagFilter([])}
+            className={`rounded-full px-2 py-0.5 text-xs font-medium ${activeFilter.length === 0 ? 'bg-black/[0.08] dark:bg-white/[0.12]' : 'muted hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'}`}
+          >
+            All trades
+          </button>
+          {data.tags.map((g) => {
+            const on = activeFilter.includes(g.id)
+            return (
+              <button
+                key={g.id}
+                type="button"
+                aria-pressed={on}
+                onClick={() => setTagFilter(on ? activeFilter.filter((x) => x !== g.id) : [...activeFilter, g.id])}
+                className={`rounded-full ${on ? '' : 'opacity-60 hover:opacity-90'}`}
+              >
+                <TagChip tag={g} />
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {data.ready && data.trades.length > 0 && !portfolio && activeFilter.length > 0 && (
+        <p className="card mt-4 px-4 py-6 text-center text-sm muted">No trades carry the selected tags.</p>
+      )}
+
       {portfolio && <StatsBar portfolio={portfolio} index={index} benchmark={benchmarks[0]} />}
 
       <nav className="mt-6 flex items-center gap-1 border-b border-black/10 dark:border-white/10" aria-label="Sections">
@@ -190,12 +239,23 @@ export function Dashboard({
             </div>
           </div>
         ) : tab === 'chart' && portfolio ? (
-          <ChartTab portfolio={portfolio} index={index} benchmarks={benchmarks} onBenchmarks={setBenchmarks} dark={theme === 'dark'} />
+          <ChartTab
+            portfolio={portfolio}
+            index={index}
+            benchmarks={benchmarks}
+            onBenchmarks={setBenchmarks}
+            dark={theme === 'dark'}
+            compare={{ tags: data.tags, allocated, market: data.market, onManage: () => setManagingTags(true) }}
+          />
         ) : tab === 'holdings' && portfolio ? (
           <HoldingsTab portfolio={portfolio} />
         ) : tab === 'trades' ? (
           <TradesTab
             trades={data.trades}
+            tags={data.tags}
+            links={data.links}
+            onLinkTag={data.linkTag}
+            onManageTags={() => setManagingTags(true)}
             onAdd={data.addTrades}
             onUpdate={data.updateTrade}
             onRemove={data.removeTrades}
@@ -204,6 +264,16 @@ export function Dashboard({
         ) : null}
       </main>
 
+      {managingTags && (
+        <TagsDialog
+          tags={data.tags}
+          trades={data.trades}
+          links={data.links}
+          onSave={data.saveTag}
+          onDelete={data.deleteTag}
+          onClose={() => setManagingTags(false)}
+        />
+      )}
       {importing && <ImportDialog existing={data.trades} onImport={data.addTrades} onClose={() => setImporting(false)} />}
     </div>
   )

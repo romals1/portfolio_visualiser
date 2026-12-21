@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react'
 import type { Portfolio } from '../lib/compute'
 import { localToday, money, percent, tone } from '../lib/format'
 import { addDays } from '../lib/sync'
+import type { Tag, TaggedTrade } from '../lib/tags'
+import type { MarketData } from '../lib/types'
 import {
   baselineIndex,
   PERIODS,
@@ -17,6 +19,7 @@ import {
 import { mainChart, METRICS, type Metric, type PeriodRow, periodRows, type View } from '../lib/views'
 import { baseLayout, type ChartColors, chartColors, seriesColor } from './chartTheme'
 import { Plot } from './Plot'
+import { TagCompare } from './TagCompare'
 import { Segmented } from './ui'
 
 const PRESETS = [
@@ -155,12 +158,15 @@ export function ChartTab({
   benchmarks,
   onBenchmarks,
   dark,
+  compare,
 }: {
   portfolio: Portfolio
   index: number[]
   benchmarks: string[]
   onBenchmarks: (b: string[]) => void
   dark: boolean
+  /** Tags to compare side by side (all of them, whatever the current tag filter). */
+  compare?: { tags: Tag[]; allocated: TaggedTrade[]; market: MarketData; onManage: () => void }
 }) {
   const [range, setRange] = useState<RangeKey>('All')
   const [metric, setMetric] = useState<Metric>('net')
@@ -344,6 +350,28 @@ export function ChartTab({
           </div>
         )}
       </Card>
+
+      {compare && compare.tags.length > 0 && (
+        <Card
+          title={`Compare tags · ${range === 'All' ? 'all time' : range}`}
+          controls={
+            <button type="button" className="btn-ghost text-xs" onClick={compare.onManage}>
+              Manage tags
+            </button>
+          }
+        >
+          <TagCompare
+            tags={compare.tags}
+            allocated={compare.allocated}
+            market={compare.market}
+            currency={p.currency}
+            benchmark={bench}
+            range={range}
+            lastDate={p.dates[e]}
+            colors={c}
+          />
+        </Card>
+      )}
 
       <Card title={`Metrics · ${range === 'All' ? 'all time' : range}`}>
         <div className="overflow-x-auto">
