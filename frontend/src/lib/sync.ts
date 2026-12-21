@@ -1,6 +1,6 @@
 /** Pure helpers for keeping the local market data cache in step with Supabase and Yahoo. */
 import type { RefreshResponse } from './api'
-import { isStale, priceSymbol, usdRateSymbol } from './markets'
+import { isMarketOpen, isStale, localDate, priceSymbol, usdRateSymbol } from './markets'
 import type { Tag } from './tags'
 import type { Bars, MarketData, PriceEvent, SymbolMeta, Trade } from './types'
 
@@ -54,6 +54,27 @@ export function applyLoad(market: MarketData, res: LoadResponse): MarketData {
   return { bars, events, meta }
 }
 
+/**
+ * While a symbol's market is open, today's bar from its latest quote (null otherwise). Yahoo's
+ * daily bars usually include the live price already; this covers the cases where they don't.
+ * The close replaces it on a later refresh because bars upsert by date.
+ */
+export function liveBar(
+  symbol: string,
+  timezone: string | null,
+  quote: { price: number | null; time: number | null } | undefined,
+  now: Date,
+): Bars | null {
+  const price = quote?.price
+  if (!quote || !price || !Number.isFinite(price) || price <= 0 || !quote.time) return null
+  if (!isMarketOpen(symbol, timezone, now)) return null
+  const at = new Date(quote.time * 1000)
+  // Ignore a stale quote (e.g. a holiday or halted symbol).
+  if (now.getTime() - at.getTime() > 30 * 60_000) return null
+  const tz = timezone ?? (symbol.endsWith('.AX') ? 'Australia/Sydney' : 'America/New_York')
+  return { d: [localDate(at, tz)], c: [price] }
+}
+
 /** Apply a Yahoo refresh for plan {symbol: from}. */
 export function applyRefresh(market: MarketData, plan: Record<string, string>, res: RefreshResponse): MarketData {
   const bars = { ...market.bars }
@@ -73,6 +94,8 @@ export function applyRefresh(market: MarketData, plan: Record<string, string>, r
       continue
     }
     if (r.bars) bars[sym] = upsertBars(bars[sym], r.bars)
+    const live = liveBar(sym, r.timezone ?? prev?.timezone ?? null, r.quote, new Date(res.fetched_at))
+    if (live) bars[sym] = upsertBars(bars[sym], live)
     if (r.events) events[sym] = upsertEvents(events[sym], r.events)
     const from = plan[sym]
     meta[sym] = {

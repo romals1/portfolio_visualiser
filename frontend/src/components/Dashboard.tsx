@@ -9,6 +9,7 @@ import type { DisplayCurrency } from '../lib/types'
 import { usePortfolioData } from '../lib/useData'
 import { ChartTab } from './ChartTab'
 import { HoldingsTab } from './HoldingsTab'
+import { isMarketOpen, priceSymbol } from '../lib/markets'
 import { ImportDialog } from './ImportDialog'
 import { StatsBar } from './StatsBar'
 import { TagChip, TagsDialog } from './TagsDialog'
@@ -83,11 +84,16 @@ export function Dashboard({
   const missing = portfolio?.missing.filter((s) => !data.fetching.includes(s)) ?? []
   const missingKey = missing.join(',')
 
+  const live = useMemo(() => {
+    const open = new Set(data.trades.map((t) => priceSymbol(t.ticker, t.exchange)))
+    return [...open].some((sym) => isMarketOpen(sym, data.market.meta[sym]?.timezone ?? null, new Date(now)))
+  }, [data.trades, data.market.meta, now])
+
   let status: React.ReactNode = null
   if (!data.ready) status = 'Loading your portfolio…'
   else if (data.syncing) status = 'Syncing…'
   else if (data.fetching.length > 0) status = `Updating ${data.fetching.length} price${data.fetching.length === 1 ? '' : 's'}…`
-  else if (lastFetch) status = `Prices updated ${relativeTime(lastFetch, now)}`
+  else if (lastFetch) status = `${live ? 'Live · ' : ''}Prices updated ${relativeTime(lastFetch, now)}`
 
   const busy = !data.ready || data.syncing || data.fetching.length > 0
 
