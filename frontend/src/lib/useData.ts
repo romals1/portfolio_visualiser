@@ -10,11 +10,15 @@ import {
   splitRefetchPlan,
   widenedHistory,
 } from './sync'
+import { linksFromRows, type NewTag, type Tag, type TagLinks } from './tags'
 import { emptyMarket, type MarketData, type NewTrade, type Trade } from './types'
 
 export interface DataState {
   trades: Trade[]
   market: MarketData
+  tags: Tag[]
+  /** Manual tag assignments: trade id -> tag ids. */
+  links: TagLinks
   /** Something to show: from the cache or the first load. */
   ready: boolean
   /** Loading trades and stored prices from Supabase. */
@@ -40,6 +44,8 @@ export function usePortfolioData(store: TradeStore, user: string, benchmarks: st
     return {
       trades: cached?.trades ?? [],
       market: cached?.market ?? emptyMarket(),
+      tags: cached?.tags ?? [],
+      links: cached?.links ?? {},
       ready: Boolean(cached),
       syncing: false,
       fetching: [],
@@ -56,7 +62,10 @@ export function usePortfolioData(store: TradeStore, user: string, benchmarks: st
       return next
     })
   }, [])
-  const save = useCallback(() => writeCache(user, { trades: ref.current.trades, market: ref.current.market }), [user])
+  const save = useCallback(() => {
+    const { trades, market, tags, links } = ref.current
+    writeCache(user, { trades, market, tags, links })
+  }, [user])
 
   const extrasRef = useRef<string[]>([])
   extrasRef.current = useMemo(
@@ -100,7 +109,12 @@ export function usePortfolioData(store: TradeStore, user: string, benchmarks: st
         const skip = Object.fromEntries(Object.keys(market.bars).filter((s) => !widened.includes(s)).map((s) => [s, '9999-12-31']))
         market = applyLoad(market, await store.load(widened, skip))
       }
-      set(() => ({ trades: sortTrades(res.trades), market, ready: true }))
+      set((s) => ({
+        trades: sortTrades(res.trades),
+        market,
+        ready: true,
+        ...(res.tags ? { tags: res.tags, links: linksFromRows(res.trade_tags ?? []) } : { tags: s.tags, links: s.links }),
+      }))
       save()
     } catch (e) {
       set(() => ({ error: message(e), ready: true }))
@@ -153,11 +167,58 @@ export function usePortfolioData(store: TradeStore, user: string, benchmarks: st
     async (ids: string[]) => {
       await store.remove(ids)
       const drop = new Set(ids)
-      set((s) => ({ trades: s.trades.filter((t) => !drop.has(t.id)) }))
+      set((s) => ({
+        trades: s.trades.filter((t) => !drop.has(t.id)),
+        links: Object.fromEntries(Object.entries(s.links).filter(([id]) => !drop.has(id))),
+      }))
       save()
     },
     [store, set, save],
   )
 
-  return { ...state, sync, refreshPrices, addTrades, updateTrade, removeTrades }
+  const saveTag = useCallback(
+    async (id: string | null, tag: NewTag) => {
+      const saved = id ? await store.updateTag(id, tag) : await store.createTag(tag)
+      set((s) => ({ tags: id ? s.tags.map((g) => (g.id === id ? saved : g)) : [...s.tags, saved] }))
+      save()
+      return saved
+    },
+    [store, set, save],
+  )
+
+  const deleteTag = useCallback(
+    async (id: string) => {
+      await store.deleteTag(id)
+      set((s) => ({
+        tags: s.tags.filter((g) => g.id !== id),
+        links: Object.fromEntries(
+          Object.entries(s.links)
+            .map(([t, ids]) => [t, ids.filter((x) => x !== id)] as const)
+            .filter(([, ids]) => ids.length > 0),
+        ),
+      }))
+      save()
+    },
+    [store, set, save],
+  )
+
+  const linkTag = useCallback(
+    async (tagId: string, tradeIds: string[], on: boolean) => {
+      await store.linkTag(tagId, tradeIds, on)
+      set((s) => {
+        const links = { ...s.links }
+        for (const t of tradeIds) {
+          const rest = (links[t] ?? []).filter((x) => x !== tagId)
+          if (on) rest.push(tagId)
+          if (rest.length) links[t] = rest
+          else delete links[t]
+        }
+        return { links }
+      })
+      save()
+    },
+    [store, set, save],
+  )
+
+  return { ...state, sync, refreshPrices, addTrades, updateTrade, removeTrades, saveTag, deleteTag, linkTag }
 }

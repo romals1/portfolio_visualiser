@@ -1,6 +1,7 @@
 /** Where trades live (Supabase, or this browser in local mode) plus the localStorage cache. */
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { LoadResponse } from './sync'
+import { cleanRule, type NewTag, type Tag, type TagLinks } from './tags'
 import type { MarketData, NewTrade, Trade } from './types'
 
 export interface TradeStore {
@@ -11,7 +12,23 @@ export interface TradeStore {
   insert(rows: NewTrade[]): Promise<Trade[]>
   update(id: string, patch: Partial<NewTrade>): Promise<Trade>
   remove(ids: string[]): Promise<void>
+  createTag(tag: NewTag): Promise<Tag>
+  updateTag(id: string, patch: Partial<NewTag>): Promise<Tag>
+  deleteTag(id: string): Promise<void>
+  /** Adds (on) or removes the manual link between each trade and the tag. */
+  linkTag(tagId: string, tradeIds: string[], on: boolean): Promise<void>
 }
+
+export function normaliseTag(row: Record<string, unknown>): Tag {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    color: (row.color as string | null) ?? null,
+    rule: cleanRule(row.rule),
+  }
+}
+
+const TAG_COLUMNS = 'id,name,color,rule'
 
 const COLUMNS = 'id,date,ticker,exchange,currency,side,quantity,price,fees,account,source,external_id,created_at'
 
@@ -50,7 +67,11 @@ export function cloudStore(client: SupabaseClient): TradeStore {
       const { data, error } = await client.rpc('load_portfolio', { p_symbols: symbols, p_since: since })
       if (error) throw new Error(error.message)
       const res = data as LoadResponse
-      return { ...res, trades: res.trades.map((t) => normaliseTrade(t as unknown as Record<string, unknown>)) }
+      return {
+        ...res,
+        trades: res.trades.map((t) => normaliseTrade(t as unknown as Record<string, unknown>)),
+        tags: res.tags?.map((g) => normaliseTag(g as unknown as Record<string, unknown>)),
+      }
     },
     async insert(rows) {
       const saved: Trade[] = []
@@ -75,10 +96,40 @@ export function cloudStore(client: SupabaseClient): TradeStore {
         if (error) throw new Error(error.message)
       }
     },
+    async createTag(tag) {
+      const { data, error } = await client.from('tags').insert(tag).select(TAG_COLUMNS).single()
+      if (error) throw new Error(error.message)
+      return normaliseTag(data as Record<string, unknown>)
+    },
+    async updateTag(id, patch) {
+      const { data, error } = await client.from('tags').update(patch).eq('id', id).select(TAG_COLUMNS).single()
+      if (error) throw new Error(error.message)
+      return normaliseTag(data as Record<string, unknown>)
+    },
+    async deleteTag(id) {
+      const { error } = await client.from('tags').delete().eq('id', id)
+      if (error) throw new Error(error.message)
+    },
+    async linkTag(tagId, tradeIds, on) {
+      for (const part of chunks(tradeIds, 200)) {
+        const { error } = on
+          ? await client
+              .from('trade_tags')
+              .upsert(part.map((trade_id) => ({ trade_id, tag_id: tagId })), { onConflict: 'trade_id,tag_id', ignoreDuplicates: true })
+          : await client.from('trade_tags').delete().eq('tag_id', tagId).in('trade_id', part)
+        if (error) throw new Error(error.message)
+      }
+    },
   }
 }
 
 const LOCAL_TRADES = 'pv:local-trades'
+const LOCAL_TAGS = 'pv:local-tags'
+
+interface LocalTags {
+  tags: Tag[]
+  links: TagLinks
+}
 
 export function localStore(): TradeStore {
   const read = (): Trade[] => {
@@ -89,10 +140,21 @@ export function localStore(): TradeStore {
     }
   }
   const write = (trades: Trade[]) => localStorage.setItem(LOCAL_TRADES, JSON.stringify(trades))
+  const readTags = (): LocalTags => {
+    try {
+      const v = JSON.parse(localStorage.getItem(LOCAL_TAGS) ?? 'null') as LocalTags | null
+      return v ?? { tags: [], links: {} }
+    } catch {
+      return { tags: [], links: {} }
+    }
+  }
+  const writeTags = (v: LocalTags) => localStorage.setItem(LOCAL_TAGS, JSON.stringify(v))
   return {
     kind: 'local',
     async load() {
-      return { trades: sortTrades(read()), symbols: [], bars: {}, events: [] }
+      const { tags, links } = readTags()
+      const trade_tags = Object.entries(links).flatMap(([trade_id, ids]) => ids.map((tag_id) => ({ trade_id, tag_id })))
+      return { trades: sortTrades(read()), tags, trade_tags, symbols: [], bars: {}, events: [] }
     },
     async insert(rows) {
       const trades = read()
@@ -114,6 +176,43 @@ export function localStore(): TradeStore {
     async remove(ids) {
       const drop = new Set(ids)
       write(read().filter((t) => !drop.has(t.id)))
+      const v = readTags()
+      for (const id of ids) delete v.links[id]
+      writeTags(v)
+    },
+    async createTag(tag) {
+      const v = readTags()
+      if (v.tags.some((g) => g.name === tag.name)) throw new Error(`A tag called ${tag.name} already exists`)
+      const saved = { ...tag, id: crypto.randomUUID() }
+      writeTags({ ...v, tags: [...v.tags, saved] })
+      return saved
+    },
+    async updateTag(id, patch) {
+      const v = readTags()
+      const i = v.tags.findIndex((g) => g.id === id)
+      if (i < 0) throw new Error('Tag not found')
+      v.tags[i] = { ...v.tags[i], ...patch }
+      writeTags(v)
+      return v.tags[i]
+    },
+    async deleteTag(id) {
+      const v = readTags()
+      const links: TagLinks = {}
+      for (const [t, ids] of Object.entries(v.links)) {
+        const rest = ids.filter((x) => x !== id)
+        if (rest.length) links[t] = rest
+      }
+      writeTags({ tags: v.tags.filter((g) => g.id !== id), links })
+    },
+    async linkTag(tagId, tradeIds, on) {
+      const v = readTags()
+      for (const t of tradeIds) {
+        const rest = (v.links[t] ?? []).filter((x) => x !== tagId)
+        if (on) rest.push(tagId)
+        if (rest.length) v.links[t] = rest
+        else delete v.links[t]
+      }
+      writeTags(v)
     },
   }
 }
@@ -121,6 +220,8 @@ export function localStore(): TradeStore {
 interface CacheEntry {
   trades: Trade[]
   market: MarketData
+  tags?: Tag[]
+  links?: TagLinks
 }
 
 const cacheKey = (user: string) => `pv:cache:v1:${user}`

@@ -3,6 +3,8 @@ import { localToday, money, number } from '../lib/format'
 import { defaultCurrency, EXCHANGES } from '../lib/markets'
 import { tradesToCsv } from '../lib/parsers'
 import type { NewTrade, Side, Trade } from '../lib/types'
+import { directTags, type Tag, type TagLinks } from '../lib/tags'
+import { TagChip } from './TagsDialog'
 import { Modal } from './ui'
 
 const PAGE = 200
@@ -152,12 +154,20 @@ function TradeForm({
 
 export function TradesTab({
   trades,
+  tags,
+  links,
+  onLinkTag,
+  onManageTags,
   onAdd,
   onUpdate,
   onRemove,
   onImport,
 }: {
   trades: Trade[]
+  tags: Tag[]
+  links: TagLinks
+  onLinkTag: (tagId: string, tradeIds: string[], on: boolean) => Promise<void>
+  onManageTags: () => void
   onAdd: (rows: NewTrade[]) => Promise<Trade[]>
   onUpdate: (id: string, patch: Partial<NewTrade>) => Promise<void>
   onRemove: (ids: string[]) => Promise<void>
@@ -171,14 +181,21 @@ export function TradesTab({
   const [busy, setBusy] = useState(false)
 
   const accounts = useMemo(() => [...new Set(trades.map((t) => t.account).filter((a): a is string => Boolean(a)))].sort(), [trades])
+  const tagsOf = useMemo(() => {
+    const byId = new Map(tags.map((g) => [g.id, g]))
+    const out = new Map<string, Tag[]>()
+    for (const t of trades) out.set(t.id, [...directTags(t, tags, links)].map((id) => byId.get(id)).filter((g): g is Tag => Boolean(g)))
+    return out
+  }, [trades, tags, links])
   const rows = useMemo(() => {
     const words = query.trim().toUpperCase().split(/\s+/).filter(Boolean)
     const list = trades.filter((t) => {
-      const hay = `${t.date} ${t.ticker} ${t.exchange} ${t.side} ${t.account ?? ''} ${t.source}`.toUpperCase()
+      const tagNames = (tagsOf.get(t.id) ?? []).map((g) => g.name).join(' ')
+      const hay = `${t.date} ${t.ticker} ${t.exchange} ${t.side} ${t.account ?? ''} ${t.source} ${tagNames}`.toUpperCase()
       return words.every((w) => hay.includes(w))
     })
     return list.reverse() // newest first (trades arrive sorted oldest first)
-  }, [trades, query])
+  }, [trades, query, tagsOf])
   const visible = rows.slice(0, limit)
   const allSelected = rows.length > 0 && rows.every((t) => selected.has(t.id))
 
@@ -212,16 +229,52 @@ export function TradesTab({
     })
   }
 
+  const tagSelected = (value: string) => {
+    if (!value) return
+    if (value === 'manage') return onManageTags()
+    const [action, tagId] = value.split(':')
+    const ids = [...selected]
+    void run(() => onLinkTag(tagId, ids, action === 'add'))
+  }
+
   return (
     <div className="card">
       <div className="flex flex-wrap items-center gap-2 border-b border-black/10 p-3 dark:border-white/10">
-        <input className="input w-56" placeholder="Filter: ticker, date, account…" aria-label="Filter trades" value={query} onChange={(e) => setQuery(e.target.value)} />
+        <input className="input w-56" placeholder="Filter: ticker, date, account, tag…" aria-label="Filter trades" value={query} onChange={(e) => setQuery(e.target.value)} />
         {selected.size > 0 ? (
           <>
             <span className="text-sm muted">{selected.size} selected</span>
             <button type="button" className="btn" disabled={busy} onClick={setAccount}>
               Set account
             </button>
+            <select
+              className="input py-1 text-sm"
+              aria-label="Tag selected trades"
+              disabled={busy}
+              value=""
+              onChange={(e) => tagSelected(e.target.value)}
+            >
+              <option value="">Tag…</option>
+              {tags.length > 0 && (
+                <optgroup label="Add tag">
+                  {tags.map((g) => (
+                    <option key={g.id} value={`add:${g.id}`}>
+                      {g.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {tags.length > 0 && (
+                <optgroup label="Remove tag">
+                  {tags.map((g) => (
+                    <option key={g.id} value={`remove:${g.id}`}>
+                      {g.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <option value="manage">New tag…</option>
+            </select>
             <button type="button" className="btn text-loss" disabled={busy} onClick={removeSelected}>
               Delete
             </button>
@@ -262,6 +315,7 @@ export function TradesTab({
               <th className="th text-right">Price</th>
               <th className="th text-right">Fees</th>
               <th className="th">Account</th>
+              <th className="th">Tags</th>
               <th className="th">Source</th>
               <th className="th" />
             </tr>
@@ -294,6 +348,18 @@ export function TradesTab({
                 <td className="td text-right">{money(t.price, t.currency)}</td>
                 <td className="td text-right">{money(t.fees, t.currency)}</td>
                 <td className="td">{t.account ?? <span className="muted">—</span>}</td>
+                <td className="td">
+                  <div className="flex flex-wrap gap-1">
+                    {(tagsOf.get(t.id) ?? []).map((g) => {
+                      const manual = links[t.id]?.includes(g.id)
+                      return (
+                        <span key={g.id} title={manual ? 'Tagged by hand' : 'Auto-tagged by rule'}>
+                          <TagChip tag={g} onRemove={manual ? () => void run(() => onLinkTag(g.id, [t.id], false)) : undefined} />
+                        </span>
+                      )
+                    })}
+                  </div>
+                </td>
                 <td className="td muted">{t.source}</td>
                 <td className="td text-right">
                   <button type="button" className="btn-ghost text-xs" onClick={() => setEditing(t)}>
@@ -304,7 +370,7 @@ export function TradesTab({
             ))}
             {rows.length === 0 && (
               <tr>
-                <td colSpan={10} className="td py-10 text-center muted">
+                <td colSpan={11} className="td py-10 text-center muted">
                   {trades.length === 0 ? 'No trades yet. Import a CSV or add one.' : 'No matching trades'}
                 </td>
               </tr>
